@@ -30,7 +30,7 @@ var VScene = (function () {
     var asp = iw / ih, tasp = W / H;
     var fit = cfg.fit === 'cover' || cfg.fit === 'contain' ? cfg.fit : (Math.abs(asp / tasp - 1) > 0.12 ? 'contain' : 'cover');
     var s0 = fit === 'cover' ? Math.max(W / iw, H / ih) : Math.min(W / iw, H / ih);
-    var HEAD = 1.12;                                   // запас на увеличение при «дыхании» и дрейфе
+    var HEAD = 1.15;                                   // запас на увеличение при «дыхании» и дрейфе
     var dw = iw * s0, dh = ih * s0;                    // размер картинки на экране при масштабе 1
     var fg = scaleTo(img, iw, ih, Math.min(iw, dw * HEAD), Math.min(ih, dh * HEAD));
 
@@ -62,7 +62,7 @@ var VScene = (function () {
     sx.fillStyle = sg; sx.fillRect(0, 0, 64, 64);
 
     var parts = [], r = rng(7), n = cfg.particles ? Math.round(cfg.partCount) : 0;
-    for (var i = 0; i < n; i++) parts.push({ x: r(), y: r(), v: 0.006 + r() * 0.014, a: 0.01 + r() * 0.03, f: 0.15 + r() * 0.5, p: r() * TAU, s: 0.012 + r() * 0.03, tw: 0.4 + r() * 0.9 });
+    for (var i = 0; i < n; i++) parts.push({ x: r(), y: r(), v: 0.010 + r() * 0.022, a: 0.01 + r() * 0.03, f: 0.15 + r() * 0.5, p: r() * TAU, s: 0.012 + r() * 0.03, tw: 0.4 + r() * 0.9 });
 
     var minS = Math.min(W, H);
     var titleLines = [];
@@ -82,7 +82,16 @@ var VScene = (function () {
       var z = 1 + (cfg.breath ? (cfg.breathAmp || 3) / 100 * br : 0) + (cfg.drift ? 0.045 * (0.5 - 0.5 * Math.cos(TAU * t / 150)) : 0);
       var px = cfg.drift ? Math.sin(TAU * t / 97) * W * 0.006 : 0, py = cfg.drift ? Math.cos(TAU * t / 131) * H * 0.005 : 0;
       var zw = dw * z, zh = dh * z;
-      ctx.drawImage(fg, W / 2 - zw / 2 + px, H / 2 - zh / 2 + py, zw, zh);
+      if (cfg.sway) {
+        /* колыхание: картинка делится на тонкие горизонтальные полоски, и они плавно покачиваются волной, как ткань на ветру */
+        z += 0.012; zw = dw * z; zh = dh * z;
+        var amp = (cfg.swayAmp == null ? 40 : cfg.swayAmp) / 100 * W * 0.0075, N = 56, dx0 = W / 2 - zw / 2 + px, dy0 = H / 2 - zh / 2 + py;
+        var sh = fg.height / N, dh2 = zh / N;
+        for (var si = 0; si < N; si++) {
+          var u = si / N, off = Math.sin(TAU * (u * 1.6 + t / 7)) * amp + Math.sin(TAU * (u * 3.1 - t / 11) + 1.3) * amp * 0.45;
+          ctx.drawImage(fg, 0, si * sh, fg.width, sh + 0.5, dx0 + off, dy0 + si * dh2, zw, dh2 + 1);
+        }
+      } else ctx.drawImage(fg, W / 2 - zw / 2 + px, H / 2 - zh / 2 + py, zw, zh);
       if (vig) ctx.drawImage(vig, 0, 0);
 
       if (cfg.glow) {

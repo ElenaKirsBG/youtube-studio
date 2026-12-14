@@ -588,6 +588,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
       <p class="muted small" style="margin-top:0">Звук берётся из вкладок «Голос», «Музыка» и «Сведение» — всё так же, как в Студии медитаций. Здесь вы выбираете картинку и эффект, и студия собирает готовый ролик (mp4) прямо на этом устройстве.</p>
       <div class="row" style="gap:22px"><div><div class="small muted">Длительность</div><div class="stat" id="vDur">0:00</div></div></div>
       <div class="small muted" id="vEst" style="margin-top:6px"></div>
+      <div class="small muted" style="margin-top:4px">Версия приложения: <span id="vVer"></span></div>
     </div>
 
     <div class="card">
@@ -595,7 +596,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
       <input type="file" id="vImg" accept="image/*" class="hidden">
       <div class="row"><button id="vPick">🖼 Выбрать картинку</button><span class="small muted" id="vImgName">Не выбрана</span></div>
       <div id="vPrevBox" class="hidden" style="margin-top:12px"><canvas id="vPrev" width="640" height="360" style="width:100%;border-radius:14px;background:#1d1815;display:block;margin:0 auto"></canvas>
-        <div class="small muted" style="margin-top:6px">Это живое превью: звук в нём не играет, свечение показано условно.</div></div>
+        <div class="row" style="margin-top:8px"><button class="mini" id="vSpeed">⏩ Ускорить ×4</button><span class="small muted"><b id="vBreath"></b></span></div><div class="small muted" style="margin-top:6px">Это живое превью: так же будет двигаться картинка в ролике. Звук в нём не играет, свечение от громкости показано условно. Если движение кажется слабым, выберите «Сильно» в блоке «Эффекты».</div></div>
       <div class="grid2" style="margin-top:12px">
         <div><label class="f">Формат</label><select id="vSize"><option value="720">YouTube 1280×720 (рекомендуется)</option><option value="1080">YouTube Full HD 1920×1080</option><option value="v720">Вертикальное 720×1280</option></select></div>
         <div><label class="f">Как вписать картинку</label><select data-vk="fit" data-vt="sel"><option value="auto">Автоматически</option><option value="cover">Заполнить весь кадр</option><option value="contain">Целиком, с мягким фоном</option></select></div>
@@ -604,10 +605,13 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:24px}
 
     <div class="card">
       <h3>Эффекты</h3>
+      <div class="row" style="margin-bottom:8px"><span class="small muted">Сразу выбрать:</span><button class="mini" data-vpreset="soft">Мягко</button><button class="mini" data-vpreset="normal">Заметно</button><button class="mini" data-vpreset="strong">Сильно</button></div>
       <label class="chk"><input type="checkbox" data-vk="breath" data-vt="chk" checked> <span><b>Дыхание</b> — картинка мягко приближается на вдохе и отдаляется на выдохе</span></label>
       <div class="sl"><label>Период дыхания, сек</label><input type="range" min="4" max="20" step="1" value="10" data-vk="breathSec" data-vt="num"><span class="v" id="vo-breathSec">10</span></div>
-      <div class="sl"><label>Размах дыхания, %</label><input type="range" min="1" max="6" step="0.5" value="3" data-vk="breathAmp" data-vt="num"><span class="v" id="vo-breathAmp">3</span></div>
+      <div class="sl"><label>Размах дыхания, %</label><input type="range" min="1" max="8" step="0.5" value="4" data-vk="breathAmp" data-vt="num"><span class="v" id="vo-breathAmp">4</span></div>
       <label class="chk"><input type="checkbox" data-vk="drift" data-vt="chk" checked> <span><b>Плавный дрейф</b> — очень медленное смещение и приближение</span></label>
+      <label class="chk"><input type="checkbox" data-vk="sway" data-vt="chk" checked> <span><b>Колыхание</b> — картинка слегка покачивается волной, как на ветру</span></label>
+      <div class="sl"><label>Сила колыхания</label><input type="range" min="10" max="100" step="5" value="40" data-vk="swayAmp" data-vt="num"><span class="v" id="vo-swayAmp">40</span></div>
       <label class="chk"><input type="checkbox" data-vk="glow" data-vt="chk" checked> <span><b>Свечение в такт звуку</b> — светлеет вместе с дыханием и громкостью звука</span></label>
       <div class="sl"><label>Сила свечения</label><input type="range" min="0" max="100" step="5" value="50" data-vk="glowPower" data-vt="num"><span class="v" id="vo-glowPower">50</span></div>
       <label class="chk"><input type="checkbox" data-vk="particles" data-vt="chk" checked> <span><b>Светлячки</b> — медленно плывущие огоньки</span></label>

@@ -1,8 +1,10 @@
 /* ---------- ВИДЕО ДЛЯ YOUTUBE ----------
    Звук приходит из движка студии порциями, кадры рисует VScene, кодирование — WebCodecs (H.264 + AAC),
    упаковка в mp4 — mp4-muxer. Всё работает прямо на устройстве, без сервера. © Елена Кирсанова */
-var V = { avIdx: null, img: null, imgBlob: null, imgName: '', prevScene: null, prevKey: '', running: false, cancel: false, lastUrl: null, lastBlob: null };
-var VCFG = { fit: 'auto', breath: true, breathSec: 10, breathAmp: 3, drift: true, glow: true, glowPower: 50, particles: true, partCount: 40, wave: false, vignette: true, title: '', titleSec: 10 };
+var VVER = '14.12.2026 · версия 3';
+var V = { frameMode: null, prevSpeed: 1, pt: 0, avIdx: null, img: null, imgBlob: null, imgName: '', prevScene: null, prevKey: '', running: false, cancel: false, lastUrl: null, lastBlob: null };
+var VCFG = { fit: 'auto', breath: true, breathSec: 10, breathAmp: 4, drift: true, sway: true, swayAmp: 40, glow: true, glowPower: 60, particles: true, partCount: 50, wave: false, vignette: true, title: '', titleSec: 10 };
+var VPRESETS = { soft: { breathAmp: 2.5, sway: false, swayAmp: 25, glowPower: 40, partCount: 25 }, normal: { breathAmp: 4, sway: true, swayAmp: 40, glowPower: 60, partCount: 50 }, strong: { breathAmp: 6, sway: true, swayAmp: 75, glowPower: 85, partCount: 90 } };
 var VFMT = { size: '720', fps: 15, quality: 'normal' };
 var VSIZES = { '720': { w: 1280, h: 720, name: 'YouTube 1280×720' }, '1080': { w: 1920, h: 1080, name: 'YouTube Full HD 1920×1080' }, 'v720': { w: 720, h: 1280, name: 'Вертикальное 720×1280' } };
 var VQ = { eco: 500, normal: 900, high: 1800 };       // кбит/с для 1280×720, для других размеров пересчитывается по площади
@@ -58,6 +60,28 @@ function vAudioCheck(blob){
     return {ok:pk>0.004, peak:pk, rms:Math.sqrt(ss/Math.max(1,n)), dur:buf.duration};
   }).catch(function(e){ return {ok:false,error:String(e&&e.message||e)}; });
 }
+
+
+/* проверка готового файла: кадры в разные моменты должны отличаться (если включены эффекты движения) */
+function vMotionCheck(blob,dur){
+  return new Promise(function(res){
+    var v=document.createElement('video'), u=URL.createObjectURL(blob), done=false;
+    function fin(o){ if(done) return; done=true; try{ URL.revokeObjectURL(u); }catch(e){} res(o); }
+    setTimeout(function(){ fin({ok:true,unknown:true,diff:0,error:'таймаут'}); },20000);
+    v.muted=true; v.playsInline=true; v.preload='auto'; v.src=u;
+    var cv=document.createElement('canvas'); cv.width=64; cv.height=36; var x=cv.getContext('2d',{willReadFrequently:true});
+    function grab(t){ return new Promise(function(r,j){ v.onseeked=function(){ try{ x.drawImage(v,0,0,64,36); r(x.getImageData(0,0,64,36).data); }catch(e){ j(e); } }; v.currentTime=t; }); }
+    v.onerror=function(){ fin({ok:true,unknown:true,diff:0,error:'видео не открывается для проверки'}); };
+    v.onloadedmetadata=function(){
+      var t1=Math.max(0.3,dur*0.2), t2=Math.max(1,dur*0.65);
+      grab(t1).then(function(a){ return grab(t2).then(function(b){
+        var d=0,n=0; for(var i=0;i<a.length;i+=4){ d+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]); n+=3; }
+        var m=d/n; fin({ok:m>0.6,diff:m});
+      }); }).catch(function(e){ fin({ok:true,unknown:true,diff:0,error:String(e&&e.message||e)}); });
+    };
+  });
+}
+function vMotionOn(){ return !!(VCFG.breath||VCFG.drift||VCFG.particles||VCFG.wave||VCFG.sway); }
 
 /* ----- проверка возможностей устройства ----- */
 function vAvcCandidates(w,h){ return (w*h<=921600)?['avc1.4d001f','avc1.64001f','avc1.42001f']:['avc1.4d0028','avc1.640028','avc1.42002a']; }
@@ -117,22 +141,24 @@ function vPrevScene(){
   cv.width=pw; cv.height=ph; cv.style.aspectRatio=z.w+'/'+z.h; cv.style.maxWidth=(z.w>=z.h?'100%':'360px');
   V.prevScene=VScene.make(V.img,pw,ph,VCFG); V.prevKey=k; return V.prevScene;
 }
-var vRaf=0, vT0=0;
+var vRaf=0, vLast=0;
 function vPrevLoop(ts){
-  vRaf=0; if(!$('#p-video').classList.contains('on')) return;
+  vRaf=0; if(!$('#p-video').classList.contains('on')){ vLast=0; return; }
   var sc=vPrevScene(), cv=$('#vPrev');
+  var dt=vLast?Math.min(0.2,(ts-vLast)/1000):0; vLast=ts; V.pt+=dt*V.prevSpeed;
   if(sc){
-    if(!vT0) vT0=ts; var t=(ts-vT0)/1000*1.0, loopT=t%((VCFG.titleSec||10)+6);
-    var lv=0.35+0.25*Math.sin(t*0.9)+0.1*Math.sin(t*2.3);
+    var t=V.pt, lv=0.35+0.25*Math.sin(t*0.9)+0.1*Math.sin(t*2.3);
     sc.draw(cv.getContext('2d'), VCFG.title?(t%((VCFG.titleSec||10)+6)):t, lv);
+    var br=VCFG.breath?(0.5-0.5*Math.cos(2*Math.PI*t/Math.max(3,VCFG.breathSec||10))):0, el=$('#vBreath');
+    if(el) el.textContent=VCFG.breath?(Math.sin(2*Math.PI*t/Math.max(3,VCFG.breathSec||10))>0?'вдох':'выдох'):'';
   }
   vRaf=requestAnimationFrame(vPrevLoop);
 }
-function vStartPrev(){ if(!vRaf){ vT0=0; vRaf=requestAnimationFrame(vPrevLoop); } }
+function vStartPrev(){ if(!vRaf){ vLast=0; vRaf=requestAnimationFrame(vPrevLoop); } }
 function vSetImage(blob,name){
   return vLoadImage(blob).then(function(im){ V.img=im; V.imgBlob=blob; V.imgName=name||'картинка'; V.prevScene=null; $('#vImgName').textContent=V.imgName+' · '+im.naturalWidth+'×'+im.naturalHeight; $('#vPrevBox').classList.remove('hidden'); vSave(); vStartPrev(); vEstimate(); });
 }
-function vSave(){ clearTimeout(vSave.t); vSave.t=setTimeout(function(){ kvSet('video',{cfg:VCFG,fmt:VFMT,img:V.imgBlob,imgName:V.imgName,avIdx:V.avIdx==null?null:V.avIdx}); },400); }
+function vSave(){ clearTimeout(vSave.t); vSave.t=setTimeout(function(){ kvSet('video',{cfg:VCFG,fmt:VFMT,img:V.imgBlob,imgName:V.imgName,avIdx:V.avIdx==null?null:V.avIdx,frameMode:V.frameMode}); },400); }
 
 /* ----- оценка размера ----- */
 function vDuration(){ return totals().total; }
@@ -164,7 +190,7 @@ function vBuild(opt){
     var aenc=new AudioEncoder({output:function(c,m){ try{ if(isAac){ var x=vAacFix(c,m,44100,2,ast); muxer.addAudioChunk(x.chunk,x.meta); } else { ast.chunks=(ast.chunks||0)+1; muxer.addAudioChunk(c,m); } }catch(e){ fail(e); } },error:fail});
     aenc.configure(sup.audio); state.aenc=aenc;
 
-    var scene=VScene.make(V.img,W,H,VCFG), cv=document.createElement('canvas'); cv.width=W; cv.height=H; var ctx=cv.getContext('2d');
+    var scene=VScene.make(V.img,W,H,VCFG), cv=document.createElement('canvas'); cv.width=W; cv.height=H; var ctx=cv.getContext('2d',{willReadFrequently:opt.frameMode==='rgba'});
     var dur=0, F=0, f=0, lvS=0, samples=0, sr=44100, done=false;
     var env=[];                                   // уровень звука по кадрам
     function pump(){ if(state.err) throw state.err; if(V.cancel) throw new Error('cancel'); }
@@ -175,7 +201,9 @@ function vBuild(opt){
         var e=env[f]==null?0:env[f], target=Math.min(1,e*5.5);
         lvS+= (target-lvS)*(target>lvS?0.5:0.12);
         scene.draw(ctx,f/fps,lvS);
-        var fr=new VideoFrame(cv,{timestamp:Math.round(f*1e6/fps),duration:Math.round(1e6/fps)});
+        var fts=Math.round(f*1e6/fps), fdu=Math.round(1e6/fps), fr;
+        if(opt.frameMode==='rgba'){ var id=ctx.getImageData(0,0,W,H); fr=new VideoFrame(id.data,{format:'RGBA',codedWidth:W,codedHeight:H,timestamp:fts,duration:fdu}); }   // пиксели копируются явно
+        else fr=new VideoFrame(cv,{timestamp:fts,duration:fdu});
         venc.encode(fr,{keyFrame:(f%(fps*2))===0}); fr.close(); f++;
         if(venc.encodeQueueSize>8||f%30===0){ return vSleep(venc.encodeQueueSize>8?15:0).then(loop); }
         return loop();
@@ -250,23 +278,33 @@ function vRun(test){
   var total=vDuration(), lenSec=test?Math.min(20,total):0;
   function prog(p,el){ $('#vBar').style.width=(p*100)+'%'; var eta=p>0.03?el/p-el:0; $('#vTxt').textContent=(test?'Пробная сборка… ':'Собираю ролик… ')+Math.round(p*100)+'%'+(eta?' · осталось ≈ '+fmt(eta):''); }
   var log=[];
-  function attempt(i){
+  function attempt(i,fm){
     var av=VAV[i];
-    return vBuild({len:lenSec,variant:av,progress:prog}).then(function(r){
+    return vBuild({len:lenSec,variant:av,frameMode:fm,progress:prog}).then(function(r){
       if(!test) return r;
       $('#vTxt').textContent='Проверяю, что в файле есть звук…';
       return vAudioCheck(r.blob).then(function(chk){
         log.push(vAstText(r,chk,i));
-        if(chk.ok){ V.avIdx=i; vSave(); r.log=log; return r; }
-        if(r.audioCodec==='opus'||i+1>=VAV.length){ var e=new Error('В пробном ролике нет звука.'); e.log=log; throw e; }
-        return attempt(i+1);
+        if(!chk.ok){
+          if(r.audioCodec==='opus'||i+1>=VAV.length){ var e=new Error('В пробном ролике нет звука.'); e.log=log; throw e; }
+          return attempt(i+1,fm);
+        }
+        V.avIdx=i;
+        if(!vMotionOn()){ V.frameMode=fm; vSave(); r.log=log; return r; }
+        $('#vTxt').textContent='Проверяю, что картинка движется…';
+        return vMotionCheck(r.blob,r.dur).then(function(mc){
+          log.push('движение картинки: '+(mc.unknown?'проверить не удалось ('+mc.error+')':(mc.ok?'есть ✓':'нет ✗'))+', отличие кадров '+mc.diff.toFixed(2)+', способ получения кадров: '+fm);
+          if(mc.ok){ V.frameMode=fm; vSave(); r.log=log; return r; }
+          if(fm==='canvas') return attempt(i,'rgba');
+          var e2=new Error('В пробном ролике картинка не двигается.'); e2.log=log; throw e2;
+        });
       });
     });
   }
-  attempt(test?(V.avIdx==null?0:V.avIdx):V.avIdx).then(function(r){
+  attempt(test?(V.avIdx==null?0:V.avIdx):V.avIdx, V.frameMode||'canvas').then(function(r){
     vFinish();
     vShowResult(r,test);
-    if(test&&r.log){ var d=$('#vDiag'); d.classList.remove('hidden'); d.textContent='Проверка звука пройдена.\n'+r.log.join('\n\n'); }
+    if(test&&r.log){ var d=$('#vDiag'); d.classList.remove('hidden'); d.textContent='Проверка пройдена: звук и движение картинки.\n\n'+r.log.join('\n\n'); }
     toast(test?'Пробный ролик готов, звук проверен':'Ролик готов');
   }).catch(function(e){ vFinish(); if(e&&e.message!=='cancel'){ var d=$('#vDiag'); d.classList.remove('hidden'); d.textContent='Ошибка сборки: '+(e&&e.message||e)+(e&&e.log?'\n\n'+e.log.join('\n\n'):''); toast('Ошибка сборки'); } else toast('Сборка остановлена'); });
 }
@@ -275,7 +313,13 @@ function vFinish(){
   if(vWake){ try{vWake.release();}catch(e){} vWake=null; }
 }
 
+function vSyncControls(){
+  document.querySelectorAll('#p-video [data-vk]').forEach(function(el){ var k=el.dataset.vk; if(!(k in VCFG)) return; if(el.dataset.vt==='chk') el.checked=!!VCFG[k]; else el.value=VCFG[k]; var o=$('#vo-'+k); if(o) o.textContent=VCFG[k]; });
+}
 function vBind(){
+  $('#vVer').textContent=VVER;
+  document.querySelectorAll('[data-vpreset]').forEach(function(b){ b.onclick=function(){ Object.assign(VCFG,VPRESETS[b.dataset.vpreset]); V.prevScene=null; vSyncControls(); vSave(); toast('Настройки применены — смотрите превью'); }; });
+  $('#vSpeed').onclick=function(){ V.prevSpeed=V.prevSpeed===1?4:1; this.textContent=V.prevSpeed===1?'⏩ Ускорить ×4':'⏪ Обычная скорость'; };
   var P=$('#p-video');
   $('#vPick').onclick=function(){ $('#vImg').click(); };
   $('#vImg').onchange=function(){ var f=this.files&&this.files[0]; this.value=''; if(!f) return; vSetImage(f,f.name).catch(function(e){ toast(e.message); }); };
@@ -293,8 +337,8 @@ function vBind(){
   $('#vCancel').onclick=function(){ V.cancel=true; };
   document.querySelectorAll('.tab').forEach(function(t){ t.addEventListener('click',function(){ if(t.dataset.tab==='video'){ vEstimate(); vStartPrev(); } }); });
   kvGet('video').then(function(d){
-    if(d){ Object.assign(VCFG,d.cfg||{}); Object.assign(VFMT,d.fmt||{}); V.avIdx=(d.avIdx==null?null:d.avIdx); }
-    P.querySelectorAll('[data-vk]').forEach(function(el){ var k=el.dataset.vk; if(!(k in VCFG)) return; if(el.dataset.vt==='chk') el.checked=!!VCFG[k]; else el.value=VCFG[k]; var o=$('#vo-'+k); if(o) o.textContent=VCFG[k]; });
+    if(d){ Object.assign(VCFG,d.cfg||{}); Object.assign(VFMT,d.fmt||{}); V.avIdx=(d.avIdx==null?null:d.avIdx); V.frameMode=d.frameMode||null; }
+    vSyncControls();
     $('#vSize').value=VFMT.size; $('#vFps').value=VFMT.fps; $('#vQual').value=VFMT.quality;
     if(d&&d.img) vSetImage(d.img,d.imgName).catch(function(){}); else vEstimate();
   });
