@@ -1,7 +1,7 @@
 /* ---------- ВИДЕО ДЛЯ YOUTUBE ----------
    Звук приходит из движка студии порциями, кадры рисует VScene, кодирование — WebCodecs (H.264 + AAC),
    упаковка в mp4 — mp4-muxer. Всё работает прямо на устройстве, без сервера. © Елена Кирсанова */
-var V = { img: null, imgBlob: null, imgName: '', prevScene: null, prevKey: '', running: false, cancel: false, lastUrl: null, lastBlob: null };
+var V = { avIdx: null, img: null, imgBlob: null, imgName: '', prevScene: null, prevKey: '', running: false, cancel: false, lastUrl: null, lastBlob: null };
 var VCFG = { fit: 'auto', breath: true, breathSec: 10, breathAmp: 3, drift: true, glow: true, glowPower: 50, particles: true, partCount: 40, wave: false, vignette: true, title: '', titleSec: 10 };
 var VFMT = { size: '720', fps: 15, quality: 'normal' };
 var VSIZES = { '720': { w: 1280, h: 720, name: 'YouTube 1280×720' }, '1080': { w: 1920, h: 1080, name: 'YouTube Full HD 1920×1080' }, 'v720': { w: 720, h: 1280, name: 'Вертикальное 720×1280' } };
@@ -10,9 +10,58 @@ function vSize(){ return VSIZES[VFMT.size] || VSIZES['720']; }
 function vKbps(){ var z=vSize(); return Math.round(VQ[VFMT.quality]*z.w*z.h/(1280*720)); }
 function vSleep(ms){ return new Promise(function(r){ setTimeout(r,ms); }); }
 
+
+/* ----- звук: варианты подачи в кодировщик и приведение AAC к виду, который нужен mp4 -----
+   Разные браузеры по-разному отдают AAC: «сырые» кадры с описанием (как Chrome) или кадры ADTS без описания.
+   Упаковщик mp4 ждёт сырые кадры и 2 байта описания (AudioSpecificConfig), иначе файл получается немым. */
+var VAV = [
+  { name: 'f32-planar',      fmt: 'f32-planar', aac: null },
+  { name: 'f32-planar+aac',  fmt: 'f32-planar', aac: { format: 'aac' } },
+  { name: 's16+aac',         fmt: 's16',        aac: { format: 'aac' } },
+  { name: 'f32+aac',         fmt: 'f32',        aac: { format: 'aac' } }
+];
+function vHex(u,n){ var o=[]; for(var i=0;i<Math.min(n,u.length);i++) o.push((u[i]<16?'0':'')+u[i].toString(16)); return o.join(''); }
+function vAsc(aot,sfi,ch){ var v=(aot<<11)|(sfi<<7)|(ch<<3); return new Uint8Array([v>>8,v&255]); }
+var VSFI=[96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+function vAacFix(chunk, meta, sr, ch, st){
+  var buf=new Uint8Array(chunk.byteLength); chunk.copyTo(buf);
+  var data=buf, desc=null, isAdts=buf.length>7&&buf[0]===0xFF&&(buf[1]&0xF0)===0xF0;
+  if(isAdts){
+    var hl=(buf[1]&1)?7:9, aot=((buf[2]>>6)&3)+1, sfi=(buf[2]>>2)&15, c=((buf[2]&1)<<2)|(buf[3]>>6);
+    data=buf.subarray(hl); desc=vAsc(aot,sfi,c||ch);
+  } else if(meta&&meta.decoderConfig&&meta.decoderConfig.description){
+    var d=meta.decoderConfig.description; desc=d instanceof ArrayBuffer?new Uint8Array(d):new Uint8Array(d.buffer,d.byteOffset,d.byteLength);
+  } else { var si=VSFI.indexOf(sr); desc=vAsc(2,si<0?4:si,ch); }
+  if(st){ st.chunks=(st.chunks||0)+1; st.bytes=(st.bytes||0)+data.length;
+    if(st.chunks===1){ st.adts=isAdts; st.first=vHex(buf,8); st.desc=vHex(desc,8); st.hasDesc=!!(meta&&meta.decoderConfig&&meta.decoderConfig.description);
+      st.cfgRate=meta&&meta.decoderConfig&&meta.decoderConfig.sampleRate; st.cfgCh=meta&&meta.decoderConfig&&meta.decoderConfig.numberOfChannels; } }
+  var nc=new EncodedAudioChunk({type:'key',timestamp:chunk.timestamp,duration:chunk.duration||Math.round(1024/sr*1e6),data:data});
+  return { chunk:nc, meta:{ decoderConfig:{ codec:'mp4a.40.2', sampleRate:sr, numberOfChannels:ch, description:desc } } };
+}
+function vMakeAudioData(av,L,R,ts,sr){
+  var n=L.length, i, data, fmt=av.fmt;
+  if(fmt==='f32-planar'){ data=new Float32Array(n*2); data.set(L,0); data.set(R,n); }
+  else if(fmt==='f32'){ data=new Float32Array(n*2); for(i=0;i<n;i++){ data[2*i]=L[i]; data[2*i+1]=R[i]; } }
+  else { data=new Int16Array(n*2); for(i=0;i<n;i++){ var a=L[i]<-1?-1:L[i]>1?1:L[i], b=R[i]<-1?-1:R[i]>1?1:R[i]; data[2*i]=a<0?a*32768:a*32767; data[2*i+1]=b<0?b*32768:b*32767; } }
+  return new AudioData({format:fmt,sampleRate:sr,numberOfFrames:n,numberOfChannels:2,timestamp:ts,data:data});
+}
+/* проверка готового файла: декодируем звук из mp4 и смотрим, есть ли в нём сигнал */
+function vAudioCheck(blob){
+  return blob.arrayBuffer().then(function(ab){
+    var C=window.OfflineAudioContext||window.webkitOfflineAudioContext, ctx=new C(2,1,44100);
+    return new Promise(function(res,rej){ var done=false, t=setTimeout(function(){ if(!done) rej(new Error('таймаут декодирования')); },30000);
+      var ok=function(b){ done=true; clearTimeout(t); res(b); }, bad=function(e){ done=true; clearTimeout(t); rej(e||new Error('не декодируется')); };
+      var p=ctx.decodeAudioData(ab,ok,bad); if(p&&p.then) p.then(ok,bad); });
+  }).then(function(buf){
+    var pk=0, ss=0, n=0;
+    for(var c=0;c<buf.numberOfChannels;c++){ var d=buf.getChannelData(c); for(var i=0;i<d.length;i+=7){ var v=Math.abs(d[i]); if(v>pk) pk=v; ss+=v*v; n++; } }
+    return {ok:pk>0.004, peak:pk, rms:Math.sqrt(ss/Math.max(1,n)), dur:buf.duration};
+  }).catch(function(e){ return {ok:false,error:String(e&&e.message||e)}; });
+}
+
 /* ----- проверка возможностей устройства ----- */
 function vAvcCandidates(w,h){ return (w*h<=921600)?['avc1.4d001f','avc1.64001f','avc1.42001f']:['avc1.4d0028','avc1.640028','avc1.42002a']; }
-function vSupport(w,h,fps,kbps){
+function vSupport(w,h,fps,kbps,av){
   var out={ok:false,video:null,audio:null,notes:[]};
   if(typeof VideoEncoder==='undefined'||typeof AudioEncoder==='undefined'||typeof VideoFrame==='undefined'||typeof AudioData==='undefined'){
     out.notes.push('В этом браузере нет кодировщика видео (WebCodecs). Нужен iOS 26 или новее / свежий Chrome.'); return Promise.resolve(out);
@@ -27,9 +76,9 @@ function vSupport(w,h,fps,kbps){
   }
   return tryVideo().then(function(vc){
     out.video=vc; if(!vc) out.notes.push('Видео H.264 '+w+'×'+h+' на этом устройстве не кодируется.');
-    var ac={codec:'mp4a.40.2',sampleRate:44100,numberOfChannels:2,bitrate:128000};
-    return AudioEncoder.isConfigSupported(ac).then(function(r){
-      if(r&&r.supported) return ac;
+    var ac0={codec:'mp4a.40.2',sampleRate:44100,numberOfChannels:2,bitrate:128000}, ac=(av&&av.aac)?Object.assign({aac:av.aac},ac0):ac0;
+    return AudioEncoder.isConfigSupported(ac).then(function(r){ if(r&&r.supported) return ac; if(ac!==ac0) return AudioEncoder.isConfigSupported(ac0).then(function(r0){ return r0&&r0.supported?ac0:null; }); return null; }).then(function(okc){
+      if(okc) return okc;
       var oc={codec:'opus',sampleRate:44100,numberOfChannels:2,bitrate:128000};
       return AudioEncoder.isConfigSupported(oc).then(function(r2){ if(r2&&r2.supported){ out.notes.push('Звук AAC не поддерживается, будет Opus (YouTube обычно принимает, но это нужно проверить).'); return oc; } return null; });
     }).catch(function(){ return null; }).then(function(a){
@@ -83,7 +132,7 @@ function vStartPrev(){ if(!vRaf){ vT0=0; vRaf=requestAnimationFrame(vPrevLoop); 
 function vSetImage(blob,name){
   return vLoadImage(blob).then(function(im){ V.img=im; V.imgBlob=blob; V.imgName=name||'картинка'; V.prevScene=null; $('#vImgName').textContent=V.imgName+' · '+im.naturalWidth+'×'+im.naturalHeight; $('#vPrevBox').classList.remove('hidden'); vSave(); vStartPrev(); vEstimate(); });
 }
-function vSave(){ clearTimeout(vSave.t); vSave.t=setTimeout(function(){ kvSet('video',{cfg:VCFG,fmt:VFMT,img:V.imgBlob,imgName:V.imgName}); },400); }
+function vSave(){ clearTimeout(vSave.t); vSave.t=setTimeout(function(){ kvSet('video',{cfg:VCFG,fmt:VFMT,img:V.imgBlob,imgName:V.imgName,avIdx:V.avIdx==null?null:V.avIdx}); },400); }
 
 /* ----- оценка размера ----- */
 function vDuration(){ return totals().total; }
@@ -103,14 +152,16 @@ function vBuild(opt){
   var state={muxer:null,venc:null,aenc:null,err:null};
   function fail(e){ if(!state.err) state.err=e; }
   function cleanup(){ try{ worker.postMessage({cmd:'pcmStop'}); }catch(e){} try{ if(state.venc&&state.venc.state!=='closed') state.venc.close(); }catch(e){} try{ if(state.aenc&&state.aenc.state!=='closed') state.aenc.close(); }catch(e){} }
-  return vSupport(W,H,fps,kbps).then(function(sup){
+  var av=opt.variant||VAV[0], ast={};
+  return vSupport(W,H,fps,kbps,av).then(function(sup){
     if(!sup.ok) throw new Error(sup.notes.join(' ')||'Устройство не поддерживает сборку видео');
     var target=new Mp4Muxer.ArrayBufferTarget();
     var muxer=new Mp4Muxer.Muxer({target:target,video:{codec:'avc',width:W,height:H,frameRate:fps},audio:{codec:sup.audio.codec==='opus'?'opus':'aac',numberOfChannels:2,sampleRate:44100},fastStart:false,firstTimestampBehavior:'offset'});
     state.muxer=muxer;
     var venc=new VideoEncoder({output:function(c,m){ try{ muxer.addVideoChunk(c,m); }catch(e){ fail(e); } },error:fail});
     venc.configure(sup.video); state.venc=venc;
-    var aenc=new AudioEncoder({output:function(c,m){ try{ muxer.addAudioChunk(c,m); }catch(e){ fail(e); } },error:fail});
+    var isAac=sup.audio.codec!=='opus';
+    var aenc=new AudioEncoder({output:function(c,m){ try{ if(isAac){ var x=vAacFix(c,m,44100,2,ast); muxer.addAudioChunk(x.chunk,x.meta); } else { ast.chunks=(ast.chunks||0)+1; muxer.addAudioChunk(c,m); } }catch(e){ fail(e); } },error:fail});
     aenc.configure(sup.audio); state.aenc=aenc;
 
     var scene=VScene.make(V.img,W,H,VCFG), cv=document.createElement('canvas'); cv.width=W; cv.height=H; var ctx=cv.getContext('2d');
@@ -135,8 +186,7 @@ function vBuild(opt){
       if(!dur){ var total=m.total; dur=opt.len?Math.min(total,opt.len):total; F=Math.max(1,Math.ceil(dur*fps)); }
       // звук → кодировщик
       if(n>0){
-        var pl=new Float32Array(n*2); pl.set(m.L,0); pl.set(m.R,n);
-        var ad=new AudioData({format:'f32-planar',sampleRate:sr,numberOfFrames:n,numberOfChannels:2,timestamp:Math.round(samples/sr*1e6),data:pl});
+        var ad=vMakeAudioData(av,m.L,m.R,Math.round(samples/sr*1e6),sr);
         aenc.encode(ad); ad.close();
         // уровень звука для кадров этого куска
         var fs=Math.ceil(samples*fps/sr), fe=Math.ceil((samples+n)*fps/sr), win=Math.round(sr/fps);
@@ -159,7 +209,7 @@ function vBuild(opt){
     }).then(function(){ return aenc.flush(); }).then(function(){ return venc.flush(); }).then(function(){
       pump(); muxer.finalize();
       var blob=new Blob([target.buffer],{type:'video/mp4'}); cleanup();
-      return {blob:blob,dur:dur,frames:F,audioCodec:sup.audio.codec,sec:(Date.now()-t0)/1000};
+      return {blob:blob,dur:dur,frames:F,audioCodec:sup.audio.codec,sec:(Date.now()-t0)/1000,ast:ast,variant:av.name};
     });
   }).catch(function(e){ cleanup(); throw e; });
 }
@@ -168,34 +218,57 @@ function vPcmGet0(){ return new Promise(function(res){ vPcmWait=res; }); }   // 
 /* ----- интерфейс ----- */
 var vWake=null;
 function vFileName(){ return slug(($('#vTitle').value||$('#mTitle').value||'Ролик').trim())+'.mp4'; }
+function vAstText(r, chk, idx){
+  var a=r.ast||{}, L=['Вариант '+(idx+1)+' ('+r.variant+'), звук '+(r.audioCodec==='opus'?'Opus':'AAC')+': кадров звука '+(a.chunks||0)+(a.bytes?', '+a.bytes+' байт':'')];
+  if(r.audioCodec!=='opus'&&a.chunks) L.push('первый кадр: '+a.first+(a.adts?' (ADTS)':'')+', описание от браузера: '+(a.hasDesc?'есть':'нет')+', передано: '+a.desc+', частота '+(a.cfgRate||'—')+', каналов '+(a.cfgCh||'—'));
+  L.push(chk.error?'проверка файла: ошибка — '+chk.error:'проверка файла: '+(chk.ok?'звук есть ✓':'тишина ✗')+', пик '+(chk.peak||0).toFixed(3)+', длина '+(chk.dur||0).toFixed(1)+' с');
+  return L.join('\n');
+}
+function vShowResult(r,test){
+  if(V.lastUrl) URL.revokeObjectURL(V.lastUrl);
+  V.lastBlob=r.blob; V.lastUrl=URL.createObjectURL(r.blob);
+  var name=(test?'ТЕСТ ':'')+vFileName(); V.lastName=name;
+  $('#vDone').innerHTML='<div class="item"><div class="t">✓ '+esc(name)+'</div><div class="small muted">'+fmt(r.dur)+' · '+(r.blob.size/1048576).toFixed(1)+' МБ · собрано за '+fmt(r.sec)+' · звук '+(r.audioCodec==='opus'?'Opus':'AAC')+'</div>'+
+    '<video controls playsinline preload="metadata" src="'+V.lastUrl+'" style="width:100%;margin-top:8px;border-radius:12px;background:#000;max-height:60vh"></video>'+
+    '<div class="row" style="margin-top:10px"><button class="primary" id="vDl">⬇ Скачать mp4</button>'+(navigator.canShare?'<button id="vSh">📤 Поделиться / в «Фото»</button>':'')+'</div></div>';
+  $('#vDone').classList.remove('hidden');
+  $('#vDl').onclick=function(){ saveFile(r.blob,name); };
+  if($('#vSh')) $('#vSh').onclick=function(){ var f=new File([r.blob],name,{type:'video/mp4'}); if(navigator.canShare&&!navigator.canShare({files:[f]})){ toast('Это устройство не отправляет файлы такого размера'); return; } navigator.share({files:[f],title:name}).catch(function(e){ if(e&&e.name!=='AbortError') toast('Отправка недоступна: '+e.message); }); };
+}
 function vRun(test){
   if(V.running){ toast('Подождите — идёт сборка'); return; }
   if(!V.img){ toast('Сначала выберите картинку'); $('#vPick').focus(); return; }
   if(segs.some(function(g){return g.loading;})){ toast('Фрагменты ещё обрабатываются'); return; }
   if(busy){ toast('Подождите — идёт обработка звука'); return; }
   if(vDuration()<=0){ toast('Нет звука для ролика'); return; }
+  if(!test&&V.avIdx==null){ toast('Сначала сделайте пробную сборку — она проверит звук'); $('#vTest').focus(); return; }
   streamStop(); stopPlay();
   V.running=true; V.cancel=false; busy=true;
-  $('#vRun').disabled=true; $('#vTest').disabled=true; $('#vCancel').classList.remove('hidden'); $('#vProg').classList.remove('hidden'); $('#vDone').classList.add('hidden'); $('#vBar').style.width='0';
+  $('#vRun').disabled=true; $('#vTest').disabled=true; $('#vCancel').classList.remove('hidden'); $('#vProg').classList.remove('hidden'); $('#vDone').classList.add('hidden'); $('#vBar').style.width='0'; $('#vDiag').classList.add('hidden');
   $('#vTxt').textContent='Готовлю…';
   try{ if(navigator.wakeLock) navigator.wakeLock.request('screen').then(function(w){vWake=w;}).catch(function(){}); }catch(e){}
   var total=vDuration(), lenSec=test?Math.min(20,total):0;
-  vBuild({len:lenSec,progress:function(p,el){
-    $('#vBar').style.width=(p*100)+'%'; var eta=p>0.03?el/p-el:0;
-    $('#vTxt').textContent='Собираю ролик… '+Math.round(p*100)+'%'+(eta?' · осталось ≈ '+fmt(eta):'');
-  }}).then(function(r){
+  function prog(p,el){ $('#vBar').style.width=(p*100)+'%'; var eta=p>0.03?el/p-el:0; $('#vTxt').textContent=(test?'Пробная сборка… ':'Собираю ролик… ')+Math.round(p*100)+'%'+(eta?' · осталось ≈ '+fmt(eta):''); }
+  var log=[];
+  function attempt(i){
+    var av=VAV[i];
+    return vBuild({len:lenSec,variant:av,progress:prog}).then(function(r){
+      if(!test) return r;
+      $('#vTxt').textContent='Проверяю, что в файле есть звук…';
+      return vAudioCheck(r.blob).then(function(chk){
+        log.push(vAstText(r,chk,i));
+        if(chk.ok){ V.avIdx=i; vSave(); r.log=log; return r; }
+        if(r.audioCodec==='opus'||i+1>=VAV.length){ var e=new Error('В пробном ролике нет звука.'); e.log=log; throw e; }
+        return attempt(i+1);
+      });
+    });
+  }
+  attempt(test?(V.avIdx==null?0:V.avIdx):V.avIdx).then(function(r){
     vFinish();
-    if(V.lastUrl) URL.revokeObjectURL(V.lastUrl);
-    V.lastBlob=r.blob; V.lastUrl=URL.createObjectURL(r.blob);
-    var name=(test?'ТЕСТ ':'')+vFileName(); V.lastName=name;
-    $('#vDone').innerHTML='<div class="item"><div class="t">✓ '+esc(name)+'</div><div class="small muted">'+fmt(r.dur)+' · '+(r.blob.size/1048576).toFixed(1)+' МБ · собрано за '+fmt(r.sec)+' · звук '+(r.audioCodec==='opus'?'Opus':'AAC')+'</div>'+
-      '<video controls playsinline preload="metadata" src="'+V.lastUrl+'" style="width:100%;margin-top:8px;border-radius:12px;background:#000;max-height:60vh"></video>'+
-      '<div class="row" style="margin-top:10px"><button class="primary" id="vDl">⬇ Скачать mp4</button>'+(navigator.canShare?'<button id="vSh">📤 Поделиться / в «Фото»</button>':'')+'</div></div>';
-    $('#vDone').classList.remove('hidden');
-    $('#vDl').onclick=function(){ saveFile(r.blob,name); };
-    if($('#vSh')) $('#vSh').onclick=function(){ var f=new File([r.blob],name,{type:'video/mp4'}); if(navigator.canShare&&!navigator.canShare({files:[f]})){ toast('Это устройство не отправляет файлы такого размера'); return; } navigator.share({files:[f],title:name}).catch(function(e){ if(e&&e.name!=='AbortError') toast('Отправка недоступна: '+e.message); }); };
-    toast(test?'Пробный ролик готов':'Ролик готов');
-  }).catch(function(e){ vFinish(); if(e&&e.message!=='cancel') { $('#vDiag').classList.remove('hidden'); $('#vDiag').textContent='Ошибка сборки: '+(e&&e.message||e); toast('Ошибка сборки'); } else toast('Сборка остановлена'); });
+    vShowResult(r,test);
+    if(test&&r.log){ var d=$('#vDiag'); d.classList.remove('hidden'); d.textContent='Проверка звука пройдена.\n'+r.log.join('\n\n'); }
+    toast(test?'Пробный ролик готов, звук проверен':'Ролик готов');
+  }).catch(function(e){ vFinish(); if(e&&e.message!=='cancel'){ var d=$('#vDiag'); d.classList.remove('hidden'); d.textContent='Ошибка сборки: '+(e&&e.message||e)+(e&&e.log?'\n\n'+e.log.join('\n\n'):''); toast('Ошибка сборки'); } else toast('Сборка остановлена'); });
 }
 function vFinish(){
   V.running=false; busy=false; $('#vRun').disabled=false; $('#vTest').disabled=false; $('#vCancel').classList.add('hidden'); $('#vProg').classList.add('hidden');
@@ -220,7 +293,7 @@ function vBind(){
   $('#vCancel').onclick=function(){ V.cancel=true; };
   document.querySelectorAll('.tab').forEach(function(t){ t.addEventListener('click',function(){ if(t.dataset.tab==='video'){ vEstimate(); vStartPrev(); } }); });
   kvGet('video').then(function(d){
-    if(d){ Object.assign(VCFG,d.cfg||{}); Object.assign(VFMT,d.fmt||{}); }
+    if(d){ Object.assign(VCFG,d.cfg||{}); Object.assign(VFMT,d.fmt||{}); V.avIdx=(d.avIdx==null?null:d.avIdx); }
     P.querySelectorAll('[data-vk]').forEach(function(el){ var k=el.dataset.vk; if(!(k in VCFG)) return; if(el.dataset.vt==='chk') el.checked=!!VCFG[k]; else el.value=VCFG[k]; var o=$('#vo-'+k); if(o) o.textContent=VCFG[k]; });
     $('#vSize').value=VFMT.size; $('#vFps').value=VFMT.fps; $('#vQual').value=VFMT.quality;
     if(d&&d.img) vSetImage(d.img,d.imgName).catch(function(){}); else vEstimate();
