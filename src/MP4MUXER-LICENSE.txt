@@ -1,0 +1,1 @@
+mp4-muxer — MIT License, Copyright (c) Vanilagy (https://github.com/Vanilagy/mp4-muxer)
